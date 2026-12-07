@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -58,13 +59,34 @@ class Renogy:
         self._key = secret_key
         self._access_key = access_key
         self._session = session
+        self._owns_session = False
         self._device_list: dict[Any, Any] = {}
+        self._datamaps: dict[str, list[dict[str, Any]]] = {}
+
+    async def __aenter__(self) -> Renogy:
+        """Enter async context manager, creating a shared session if needed."""
+        if self._session is None:
+            self._session = aiohttp.ClientSession()
+            self._owns_session = True
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: Any | None,
+    ) -> None:
+        """Exit async context manager, closing owned session."""
+        if self._owns_session and self._session is not None:
+            await self._session.close()
+            self._session = None
+            self._owns_session = False
 
     async def process_request(
         self,
         url: str,
         headers: dict,
-    ) -> dict[Any, Any]:
+    ) -> Any:
         """Process API requests."""
         if self._session is not None:
             return await self._request(self._session, url, headers)
@@ -77,12 +99,15 @@ class Renogy:
         session: aiohttp.ClientSession,
         url: str,
         headers: dict,
-    ) -> dict[Any, Any]:
+    ) -> Any:
         """Process API requests."""
         _LOGGER.debug("Request URL: %s", url)
         timeout = aiohttp.ClientTimeout(total=90)
         try:
             async with session.get(url, headers=headers, timeout=timeout) as response:
+                if exc_cls := STATUS_EXCEPTIONS.get(response.status):
+                    raise exc_cls
+
                 message: Any = {}
                 try:
                     message = await response.text()
@@ -97,8 +122,6 @@ class Renogy:
                     _LOGGER.warning("Non-JSON response: %s", message)
                     message = {"error": message}
 
-                if exc_cls := STATUS_EXCEPTIONS.get(response.status):
-                    raise exc_cls
                 if response.status != 200:
                     _LOGGER.error(  # pylint: disable-next=line-too-long
                         "An error retrieving data from the server, code: %s\n"
@@ -122,16 +145,19 @@ class Renogy:
         self,
         path: str,
         params: dict[Any, Any] | None = None,
-    ) -> dict[Any, Any]:
+    ) -> Any:
         """Build signed headers and perform a GET request."""
         timestamp = int(time.time() * 1000)
-        signature = calc_sign(path, urlencode(params or {}), timestamp, self._key)
+        param_str = urlencode(params or {})
+        signature = calc_sign(path, param_str, timestamp, self._key)
         headers = {
+            **DEFAULT_HEADERS,
             "Access-Key": self._access_key,
             "Signature": signature,
             "Timestamp": str(timestamp),
         }
-        return await self.process_request(BASE_URL + path, headers)
+        url = f"{BASE_URL}{path}?{param_str}" if param_str else f"{BASE_URL}{path}"
+        return await self.process_request(url, headers)
 
     async def _build_device(
         self,
@@ -154,25 +180,38 @@ class Renogy:
         data["connection"] = connection_map.get(raw["connectType"], "Unknown")
         data["serial"] = raw["sn"]
         data["model"] = raw["sku"]
+        if "category" in raw:
+            data["category"] = raw["category"]
+        if "addTime" in raw:
+            data["addTime"] = raw["addTime"]
         data["data"] = await self.get_realtime_data(data["deviceId"])
         return data
 
     async def get_devices(self) -> dict:
         """Provide list of devices associated with account."""
-        processed_devices = {}
+        if self._session is None:
+            async with self:
+                return await self._get_devices()
+        return await self._get_devices()
+
+    async def _get_devices(self) -> dict:
+        """Fetch and build all devices using the active session."""
         responses = await self._signed_get(DEVICE_LIST)
 
         _LOGGER.debug("Response: %s", responses)
+
+        if not isinstance(responses, list):
+            _LOGGER.error("Unexpected device list response: %s", responses)
+            return {}
 
         if len(responses) == 0:
             _LOGGER.info("Renogy API returned no devices.")
             raise NoDevices
 
+        pending: list[tuple[dict[str, Any], str | None]] = []
         for response in responses:
             if "deviceId" in response.keys():
-                # Main 'hub' data
-                hub = await self._build_device(response)
-                processed_devices[hub["deviceId"]] = hub
+                pending.append((response, None))
 
                 if "sublist" in response.keys():
                     subdevices = response["sublist"]
@@ -184,10 +223,12 @@ class Renogy:
                     if length > 0:
                         for device in subdevices:
                             _LOGGER.debug("Device: %s", device)
-                            sub = await self._build_device(
-                                device, parent_id=response["deviceId"]
-                            )
-                            processed_devices[sub["deviceId"]] = sub
+                            pending.append((device, response["deviceId"]))
+
+        built_devices = await asyncio.gather(
+            *(self._build_device(raw, parent_id=pid) for raw, pid in pending)
+        )
+        processed_devices = {device["deviceId"]: device for device in built_devices}
 
         self._device_list = processed_devices
         return self._device_list
@@ -196,13 +237,21 @@ class Renogy:
         """Provide realtime data of specified device_id."""
         response = await self._signed_get(f"/device/data/latest/{device_id}")
         _LOGGER.debug("Response realtime: %s", response)
-        if "data" not in response.keys():
+        if not isinstance(response, dict) or "data" not in response:
             _LOGGER.warning("No data in API response.")
             return {}
 
         if response["data"] != {}:
-            datamap = await self._signed_get(f"/device/datamap/{device_id}")
-            _LOGGER.debug("Datamap: %s", datamap)
+            datamap = self._datamaps.get(device_id)
+            if datamap is None:
+                fetched = await self._signed_get(f"/device/datamap/{device_id}")
+                _LOGGER.debug("Datamap: %s", fetched)
+                if isinstance(fetched, list):
+                    datamap = fetched
+                    self._datamaps[device_id] = datamap
+                else:
+                    _LOGGER.warning("Unexpected datamap response: %s", fetched)
+                    datamap = []
             for reading in datamap:
                 key = reading["name"]
                 if key in response["data"]:
@@ -212,3 +261,20 @@ class Renogy:
                     )
 
         return response["data"]
+
+    async def get_history_data(
+        self,
+        device_id: str,
+        year: int,
+        month: int,
+        utc_offset_hours: int = 0,
+    ) -> Any:
+        """Provide historical data of specified device_id."""
+        params = {
+            "year": year,
+            "month": month,
+            "utcOffsetHours": utc_offset_hours,
+        }
+        response = await self._signed_get(f"/device/data/history/{device_id}", params)
+        _LOGGER.debug("Response history: %s", response)
+        return response

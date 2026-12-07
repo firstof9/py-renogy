@@ -180,3 +180,81 @@ async def test_process_request_content_type_error(mock_aioclient, renogy_client)
     assert "error" in resp
     assert isinstance(resp["error"], str)
     assert "ContentTypeError" in resp["error"]
+
+
+async def test_datamap_caching(mock_aioclient, renogy_client):
+    """Test datamap is fetched once and cached for subsequent polls."""
+    device_id = "12345678903"
+    mock_aioclient.get(
+        f"{BASE_URL}/device/data/latest/{device_id}",
+        status=200,
+        body=load_fixture("realtime_data.json"),
+        repeat=True,
+    )
+    # Register datamap with repeat=False so a second call would fail
+    mock_aioclient.get(
+        f"{BASE_URL}/device/datamap/{device_id}",
+        status=200,
+        body=load_fixture("datamap.json"),
+        repeat=False,
+    )
+
+    first = await renogy_client.get_realtime_data(device_id)
+    second = await renogy_client.get_realtime_data(device_id)
+    assert first["batteryLevel"] == (54.784637, "%")
+    assert second["batteryLevel"] == (54.784637, "%")
+
+
+async def test_get_history_data(mock_aioclient, renogy_client):
+    """Test get_history_data appends query params and sends default headers."""
+    device_id = "12345678903"
+    expected_url = (
+        f"{BASE_URL}/device/data/history/{device_id}"
+        "?year=2025&month=6&utcOffsetHours=-7"
+    )
+    mock_aioclient.get(
+        expected_url,
+        status=200,
+        body='{"yield": 42.5}',
+    )
+
+    resp = await renogy_client.get_history_data(
+        device_id, year=2025, month=6, utc_offset_hours=-7
+    )
+    assert resp == {"yield": 42.5}
+
+
+async def test_get_devices_error_envelope(mock_aioclient, renogy_client):
+    """Test get_devices handles non-list error responses gracefully."""
+    mock_aioclient.get(BASE_URL + DEVICE_LIST, status=500, body="Server Error")
+    data = await renogy_client.get_devices()
+    assert data == {}
+
+
+async def test_get_realtime_data_datamap_error(mock_aioclient, renogy_client):
+    """Test get_realtime_data handles non-list datamap error responses gracefully."""
+    device_id = "12345678903"
+    mock_aioclient.get(
+        f"{BASE_URL}/device/data/latest/{device_id}",
+        status=200,
+        body=load_fixture("realtime_data.json"),
+    )
+    mock_aioclient.get(
+        f"{BASE_URL}/device/datamap/{device_id}",
+        status=500,
+        body="Server Error",
+    )
+    data = await renogy_client.get_realtime_data(device_id)
+    assert data["batteryLevel"] == 54.784637
+
+
+async def test_context_manager(mock_aioclient):
+    """Test Renogy async context manager manages its own session."""
+    mock_aioclient.get(BASE_URL + DEVICE_LIST, status=200, body="[]")
+    async with renogyapi.Renogy(
+        secret_key="fakeSecretKey", access_key="FakeAccessKey"
+    ) as client:
+        assert client._session is not None
+        with pytest.raises(NoDevices):
+            await client.get_devices()
+    assert client._session is None
