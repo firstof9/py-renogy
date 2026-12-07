@@ -7,3 +7,7 @@ Python Library for Renogy API
 
 A python library for communicating with the Renogy API.
 
+## Documentation
+
+Renogy Cloud OpenAPI reference documentation is available in [docs/](docs/README.md).
+
