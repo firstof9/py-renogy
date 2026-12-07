@@ -13,6 +13,8 @@ import pytest
 from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
+import renogyapi
+
 
 class MockRequestCall:
     """Represent a recorded mock request call."""
@@ -130,6 +132,29 @@ class AiohttpClientMock:
         self.mocked_responses: list[MockResponse] = []
         self._patchers: list[Any] = []
 
+    def add(
+        self,
+        method: str,
+        url: str | URL,
+        status: int = 200,
+        body: str | bytes | dict[str, Any] | None = None,
+        exception: type[BaseException] | BaseException | None = None,
+        repeat: bool = False,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        """Queue a mocked HTTP response."""
+        self.mocked_responses.append(
+            MockResponse(
+                method,
+                url,
+                status=status,
+                body=body,
+                exception=exception,
+                repeat=repeat,
+                headers=headers,
+            )
+        )
+
     def get(
         self,
         url: str | URL,
@@ -140,16 +165,14 @@ class AiohttpClientMock:
         headers: dict[str, str] | None = None,
     ) -> None:
         """Queue a mocked GET response."""
-        self.mocked_responses.append(
-            MockResponse(
-                "GET",
-                url,
-                status=status,
-                body=body,
-                exception=exception,
-                repeat=repeat,
-                headers=headers,
-            )
+        self.add(
+            "GET",
+            url,
+            status=status,
+            body=body,
+            exception=exception,
+            repeat=repeat,
+            headers=headers,
         )
 
     def post(
@@ -162,16 +185,14 @@ class AiohttpClientMock:
         headers: dict[str, str] | None = None,
     ) -> None:
         """Queue a mocked POST response."""
-        self.mocked_responses.append(
-            MockResponse(
-                "POST",
-                url,
-                status=status,
-                body=body,
-                exception=exception,
-                repeat=repeat,
-                headers=headers,
-            )
+        self.add(
+            "POST",
+            url,
+            status=status,
+            body=body,
+            exception=exception,
+            repeat=repeat,
+            headers=headers,
         )
 
     def __enter__(self) -> AiohttpClientMock:
@@ -251,3 +272,9 @@ def mock_aioclient() -> Generator[AiohttpClientMock]:
     """Fixture to mock aioclient calls."""
     with AiohttpClientMock() as m:
         yield m
+
+
+@pytest.fixture
+def renogy_client() -> renogyapi.Renogy:
+    """Fixture providing a Renogy client with fake credentials."""
+    return renogyapi.Renogy(secret_key="fakeSecretKey", access_key="FakeAccessKey")
