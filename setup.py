@@ -6,11 +6,10 @@ from setuptools import find_packages, setup
 
 PROJECT_DIR = Path(__file__).parent.resolve()
 README_FILE = PROJECT_DIR / "README.md"
-VERSION = "1.2.3"
 
 setup(
     name="py_renogy",
-    version=VERSION,
+    use_scm_version=True,
     url="https://github.com/firstof9/py-renogy",
     download_url="https://github.com/firstof9/py-renogy",
     author="firstof9",
