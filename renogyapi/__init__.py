@@ -27,17 +27,12 @@ CONNECTION_TYPE = {
     "": "Hub",
 }
 
-SUBDEVICE_CONNECTION_TYPE = {
-    "zigbee": "Zigbee",
-    "bt": "Bluetooth",
-    "rvc": "RVC",
-    "rs485": "RS485",
-    "rs232": "RS232",
-    "ethernet": "Ethernet",
-    "wifi": "Wifi",
-    "can": "CANBUS",
-    "mesh": "Mesh",
-    "": "Unknown",
+SUBDEVICE_CONNECTION_TYPE = {**CONNECTION_TYPE, "": "Unknown"}
+
+STATUS_EXCEPTIONS: dict[int, type[Exception]] = {
+    404: UrlNotFound,
+    401: NotAuthorized,
+    429: RateLimit,
 }
 
 BASE_URL = "https://openapi.renogy.com"
@@ -102,12 +97,8 @@ class Renogy:
                     _LOGGER.warning("Non-JSON response: %s", message)
                     message = {"error": message}
 
-                if response.status == 404:
-                    raise UrlNotFound
-                if response.status == 401:
-                    raise NotAuthorized
-                if response.status == 429:
-                    raise RateLimit
+                if exc_cls := STATUS_EXCEPTIONS.get(response.status):
+                    raise exc_cls
                 if response.status != 200:
                     _LOGGER.error(  # pylint: disable-next=line-too-long
                         "An error retrieving data from the server, code: %s\n"
@@ -127,19 +118,49 @@ class Renogy:
 
         return message
 
-    async def get_devices(self) -> dict:
-        """Provide list of devices associated with account."""
-        processed_devices = {}
+    async def _signed_get(
+        self,
+        path: str,
+        params: dict[Any, Any] | None = None,
+    ) -> dict[Any, Any]:
+        """Build signed headers and perform a GET request."""
         timestamp = int(time.time() * 1000)
-        params: dict[Any, Any] = {}
-        signature = calc_sign(DEVICE_LIST, urlencode(params), timestamp, self._key)
+        signature = calc_sign(path, urlencode(params or {}), timestamp, self._key)
         headers = {
             "Access-Key": self._access_key,
             "Signature": signature,
             "Timestamp": str(timestamp),
         }
-        url = BASE_URL + DEVICE_LIST
-        responses = await self.process_request(url, headers)
+        return await self.process_request(BASE_URL + path, headers)
+
+    async def _build_device(
+        self,
+        raw: dict[str, Any],
+        *,
+        parent_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Build a normalized device dictionary with realtime data."""
+        connection_map = (
+            SUBDEVICE_CONNECTION_TYPE if parent_id is not None else CONNECTION_TYPE
+        )
+        data: dict[str, Any] = {}
+        if parent_id is not None:
+            data["parent"] = parent_id
+        data["deviceId"] = raw["deviceId"]
+        data["name"] = raw["name"]
+        data["mac"] = raw["mac"]
+        data["firmware"] = raw["firmware"]
+        data["status"] = raw["onlineStatus"]
+        data["connection"] = connection_map.get(raw["connectType"], "Unknown")
+        data["serial"] = raw["sn"]
+        data["model"] = raw["sku"]
+        data["data"] = await self.get_realtime_data(data["deviceId"])
+        return data
+
+    async def get_devices(self) -> dict:
+        """Provide list of devices associated with account."""
+        processed_devices = {}
+        responses = await self._signed_get(DEVICE_LIST)
 
         _LOGGER.debug("Response: %s", responses)
 
@@ -150,20 +171,8 @@ class Renogy:
         for response in responses:
             if "deviceId" in response.keys():
                 # Main 'hub' data
-                data = {}
-                data["deviceId"] = response["deviceId"]
-                data["name"] = response["name"]
-                data["mac"] = response["mac"]
-                data["firmware"] = response["firmware"]
-                data["status"] = response["onlineStatus"]
-                data["connection"] = CONNECTION_TYPE.get(
-                    response["connectType"], "Unknown"
-                )
-                data["serial"] = response["sn"]
-                data["model"] = response["sku"]
-                data["data"] = await self.get_realtime_data(data["deviceId"])
-
-                processed_devices[data["deviceId"]] = data
+                hub = await self._build_device(response)
+                processed_devices[hub["deviceId"]] = hub
 
                 if "sublist" in response.keys():
                     subdevices = response["sublist"]
@@ -175,54 +184,24 @@ class Renogy:
                     if length > 0:
                         for device in subdevices:
                             _LOGGER.debug("Device: %s", device)
-                            data = {}
-                            data["parent"] = response["deviceId"]
-                            data["deviceId"] = device["deviceId"]
-                            data["name"] = device["name"]
-                            data["mac"] = device["mac"]
-                            data["firmware"] = device["firmware"]
-                            data["status"] = device["onlineStatus"]
-                            data["connection"] = SUBDEVICE_CONNECTION_TYPE.get(
-                                device["connectType"], "Unknown"
+                            sub = await self._build_device(
+                                device, parent_id=response["deviceId"]
                             )
-                            data["serial"] = device["sn"]
-                            data["model"] = device["sku"]
-                            data["data"] = await self.get_realtime_data(
-                                data["deviceId"]
-                            )
-                            processed_devices[data["deviceId"]] = data
+                            processed_devices[sub["deviceId"]] = sub
 
         self._device_list = processed_devices
         return self._device_list
 
     async def get_realtime_data(self, device_id: str) -> dict:
         """Provide realtime data of specified device_id."""
-        timestamp = int(time.time() * 1000)
-        path = f"/device/data/latest/{device_id}"
-        params: dict[Any, Any] = {}
-        signature = calc_sign(path, urlencode(params), timestamp, self._key)
-        headers = {
-            "Access-Key": self._access_key,
-            "Signature": signature,
-            "Timestamp": str(timestamp),
-        }
-        url = BASE_URL + path
-        response = await self.process_request(url, headers)
+        response = await self._signed_get(f"/device/data/latest/{device_id}")
         _LOGGER.debug("Response realtime: %s", response)
         if "data" not in response.keys():
             _LOGGER.warning("No data in API response.")
             return {}
 
         if response["data"] != {}:
-            path = f"/device/datamap/{device_id}"
-            signature = calc_sign(path, urlencode(params), timestamp, self._key)
-            headers = {
-                "Access-Key": self._access_key,
-                "Signature": signature,
-                "Timestamp": str(timestamp),
-            }
-            url = BASE_URL + path
-            datamap = await self.process_request(url, headers)
+            datamap = await self._signed_get(f"/device/datamap/{device_id}")
             _LOGGER.debug("Datamap: %s", datamap)
             for reading in datamap:
                 key = reading["name"]
